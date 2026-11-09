@@ -88,10 +88,13 @@ function pointToSegmentDistance(plat, plon, lat1, lon1, lat2, lon2) {
 }
 
 /**
- * Decode an OSRM-encoded polyline (precision 5).
+ * Decode a polyline (precision 5 for OSRM, precision 6 for Valhalla).
+ * @param {string} encoded
+ * @param {number} precision - default 5
  * @returns {Array<[number, number]>} array of [lat, lng]
  */
-export function decodePolyline(encoded) {
+export function decodePolyline(encoded, precision = 5) {
+    const factor = 10 ** precision;
     const points = [];
     let index = 0;
     let lat = 0;
@@ -118,10 +121,29 @@ export function decodePolyline(encoded) {
         } while (byte >= 0x20);
         lng += (result & 1) ? ~(result >> 1) : (result >> 1);
 
-        points.push([lat / 1e5, lng / 1e5]);
+        points.push([lat / factor, lng / factor]);
     }
 
     return points;
+}
+
+/**
+ * Create a small square polygon around a lat/lon point for Valhalla exclude_polygons.
+ * @param {number} lat
+ * @param {number} lon
+ * @param {number} radiusMeters - half-side in meters (keep circumference small)
+ * @returns {Array<[number, number]>} ring of [lon, lat] coordinates
+ */
+export function createExcludePolygon(lat, lon, radiusMeters = 28) {
+    const dLat = radiusMeters / 111320;
+    const dLon = radiusMeters / (111320 * Math.max(0.2, Math.cos(lat * DEG_TO_RAD)));
+    return [
+        [lon - dLon, lat - dLat],
+        [lon + dLon, lat - dLat],
+        [lon + dLon, lat + dLat],
+        [lon - dLon, lat + dLat],
+        [lon - dLon, lat - dLat],
+    ];
 }
 
 /**

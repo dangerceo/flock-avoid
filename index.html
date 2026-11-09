@@ -8,7 +8,7 @@
   <link rel="preconnect" href="https://fonts.googleapis.com">
   <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
   <link href="https://fonts.googleapis.com/css2?family=Inter:wght@300;400;500;600;700;800;900&family=JetBrains+Mono:wght@400;500;600&display=swap" rel="stylesheet">
-  <link rel="stylesheet" href="/style.css">
+  <link rel="stylesheet" href="./style.css">
 </head>
 <body>
   <div id="app">
@@ -41,7 +41,7 @@
               <circle cx="7" cy="7" r="2" fill="currentColor"/>
             </svg>
           </div>
-          <input type="text" id="origin-input" placeholder="Starting point" autocomplete="off">
+          <input type="text" id="origin-input" placeholder="Starting point (or click map)" autocomplete="off">
           <div class="suggestions-dropdown" id="origin-suggestions"></div>
         </div>
 
@@ -57,7 +57,7 @@
               <path d="M7 1l6 12H1L7 1z" fill="currentColor"/>
             </svg>
           </div>
-          <input type="text" id="dest-input" placeholder="Destination" autocomplete="off">
+          <input type="text" id="dest-input" placeholder="Destination (or click map)" autocomplete="off">
           <div class="suggestions-dropdown" id="dest-suggestions"></div>
         </div>
 
@@ -66,6 +66,26 @@
             <path d="M3 15L15 3M15 3H8M15 3v7" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/>
           </svg>
           <span>Find Safe Route</span>
+        </button>
+      </div>
+
+      <!-- Quick Demo Presets & Map Controls -->
+      <div class="presets-bar">
+        <span class="presets-label">Try preset:</span>
+        <div class="presets-list">
+          <button type="button" class="preset-chip" data-preset="sf">SF Mission</button>
+          <button type="button" class="preset-chip" data-preset="la">LA → San Diego</button>
+          <button type="button" class="preset-chip" data-preset="atl">Atlanta</button>
+        </div>
+      </div>
+
+      <div class="controls-bar">
+        <button type="button" id="scan-viewport-btn" class="secondary-button" title="Load all ALPR cameras in current map area">
+          <svg width="14" height="14" viewBox="0 0 16 16" fill="none">
+            <circle cx="8" cy="8" r="6" stroke="currentColor" stroke-width="1.5"/>
+            <circle cx="8" cy="8" r="2" fill="currentColor"/>
+          </svg>
+          <span>Scan Map Area for Cameras</span>
         </button>
       </div>
 
@@ -84,18 +104,21 @@
     <div id="route-panel" class="glass-panel route-panel hidden">
       <div class="route-panel-header">
         <h2>Route Comparison</h2>
-        <button id="close-route-panel" class="close-btn">
-          <svg width="16" height="16" viewBox="0 0 16 16" fill="none">
-            <path d="M4 4l8 8M12 4l-8 8" stroke="currentColor" stroke-width="2" stroke-linecap="round"/>
-          </svg>
-        </button>
+        <div class="route-panel-actions">
+          <button id="toggle-steps-btn" class="text-btn" title="Show turn-by-turn directions">Directions</button>
+          <button id="close-route-panel" class="close-btn" title="Close comparison">
+            <svg width="16" height="16" viewBox="0 0 16 16" fill="none">
+              <path d="M4 4l8 8M12 4l-8 8" stroke="currentColor" stroke-width="2" stroke-linecap="round"/>
+            </svg>
+          </button>
+        </div>
       </div>
 
       <div class="route-cards">
-        <div class="route-card normal-route">
+        <div class="route-card normal-route" id="normal-route-card">
           <div class="route-card-header">
             <div class="route-dot normal-dot"></div>
-            <span class="route-label">Normal Route</span>
+            <span class="route-label">Fastest Standard</span>
           </div>
           <div class="route-card-stats">
             <div class="stat">
@@ -113,11 +136,11 @@
           </div>
         </div>
 
-        <div class="route-card safe-route">
+        <div class="route-card safe-route active-card" id="safe-route-card">
           <div class="route-card-header">
             <div class="route-dot safe-dot"></div>
             <span class="route-label">Privacy Route</span>
-            <span class="badge">Recommended</span>
+            <span class="badge">Active Avoidance</span>
           </div>
           <div class="route-card-stats">
             <div class="stat">
@@ -137,6 +160,7 @@
       </div>
 
       <div class="route-summary" id="route-summary"></div>
+      <div class="route-steps hidden" id="route-steps"></div>
     </div>
 
     <!-- Loading Overlay -->
@@ -148,6 +172,6 @@
     </div>
   </div>
 
-  <script type="module" src="/src/main.js"></script>
+  <script type="module" src="./src/main.js"></script>
 </body>
 </html>
