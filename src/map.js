@@ -37,11 +37,87 @@ function directionTickImage() {
   return ctx.getImageData(0, 0, size, size);
 }
 
+const lastData = { cameras: EMPTY, 'normal-route': EMPTY, 'safe-route': EMPTY };
+let basemap = 'fallback'; // which mapservice.basemaps entry is showing
+let dangerUp = false;
+
+const inside = ([w, s, e, n], lon, lat) => lon >= w && lon <= e && lat >= s && lat <= n;
+
+/** Danger tiles when centred on its region with the whole view inside its coverage; else the fallback. */
+function wantedBasemap() {
+  const danger = mapservice.basemaps.danger;
+  if (!danger || !dangerUp) return 'fallback';
+  const c = map.getCenter();
+  const b = map.getBounds();
+  const viewCovered =
+    inside(danger.coverage, b.getWest(), b.getSouth()) && inside(danger.coverage, b.getEast(), b.getNorth());
+  return inside(danger.region, c.lng, c.lat) && viewCovered ? 'danger' : 'fallback';
+}
+
+function switchBasemapIfNeeded() {
+  const want = wantedBasemap();
+  if (want === basemap) return;
+  basemap = want;
+  map.setStyle(mapservice.basemaps[want].styleUrl, { diff: false }); // 'style.load' re-adds our layers
+}
+
+/** (Re)install everything of ours on top of whichever basemap style just loaded. */
+function installOverlays() {
+  // Globe when zoomed out; MapLibre blends to a flat map as you zoom in.
+  map.setProjection({ type: 'globe' });
+  map.setSky({ 'atmosphere-blend': ['interpolate', ['linear'], ['zoom'], 0, 1, 4, 0.7, 6, 0] });
+  applyTweaks(map, mapservice.basemaps[basemap].tweaks);
+
+  if (!map.hasImage('camera-direction')) map.addImage('camera-direction', directionTickImage(), { pixelRatio: 2 });
+  for (const id of Object.keys(lastData)) {
+    if (!map.getSource(id)) map.addSource(id, { type: 'geojson', data: lastData[id] });
+  }
+  const add = (layer) => { if (!map.getLayer(layer.id)) map.addLayer(layer); };
+
+  add({
+    id: 'normal-route', type: 'line', source: 'normal-route',
+    layout: { 'line-cap': 'round', 'line-join': 'round' },
+    paint: { 'line-color': '#f87171', 'line-width': 4, 'line-opacity': 0.6, 'line-dasharray': [2.5, 2] },
+  });
+  add({
+    id: 'safe-route', type: 'line', source: 'safe-route',
+    layout: { 'line-cap': 'round', 'line-join': 'round' },
+    paint: { 'line-color': '#34d399', 'line-width': 5, 'line-opacity': 0.85 },
+  });
+  add({
+    id: 'cameras-glow', type: 'circle', source: 'cameras',
+    paint: {
+      'circle-radius': ['case', ['get', 'avoided'], 12, 9],
+      'circle-color': '#f87171', 'circle-opacity': 0.25, 'circle-blur': 0.8,
+    },
+  });
+  add({
+    id: 'cameras-direction', type: 'symbol', source: 'cameras', minzoom: 12,
+    filter: ['has', 'bearing'],
+    layout: {
+      'icon-image': 'camera-direction',
+      'icon-rotate': ['get', 'bearing'],
+      'icon-rotation-alignment': 'map',
+      'icon-allow-overlap': true,
+      'icon-ignore-placement': true,
+    },
+  });
+  add({
+    id: 'cameras', type: 'circle', source: 'cameras',
+    paint: {
+      'circle-radius': ['interpolate', ['linear'], ['zoom'], 5, 2, 12, 5],
+      'circle-color': '#f87171',
+      'circle-stroke-color': ['case', ['get', 'avoided'], '#ffffff', 'rgba(248,113,113,0.6)'],
+      'circle-stroke-width': ['interpolate', ['linear'], ['zoom'], 5, 0.5, 12, 2],
+    },
+  });
+}
+
 export function initMap(containerId) {
   maplibregl.setWorkerUrl(workerUrl);
   map = new maplibregl.Map({
     container: containerId,
-    style: mapservice.styleUrl,
+    style: mapservice.basemaps.fallback.styleUrl,
     center: [-98.35, 39.5], // Center of US
     zoom: 4,
     minZoom: 1.8,
@@ -55,80 +131,55 @@ export function initMap(containerId) {
   map.addControl(new maplibregl.NavigationControl({ visualizePitch: true }), 'bottom-right');
   map.addControl(new maplibregl.GlobeControl(), 'bottom-right');
 
-  ready = new Promise((resolve) =>
-    map.once('style.load', () => {
-      // Globe when zoomed out; MapLibre blends to a flat map as you zoom in.
-      map.setProjection({ type: 'globe' });
-      map.setSky({ 'atmosphere-blend': ['interpolate', ['linear'], ['zoom'], 0, 1, 4, 0.7, 6, 0] });
+  ready = new Promise((resolve) => map.once('style.load', resolve));
+  map.on('style.load', installOverlays);
 
-      applyTweaks(map, mapservice.styleTweaks);
+  // Regional basemap: only ever switch to Danger tiles after its health check answers.
+  const danger = mapservice.basemaps.danger;
+  if (danger) {
+    fetch(danger.healthUrl, { signal: AbortSignal.timeout(4000), cache: 'no-store' })
+      .then((r) => r.ok && r.json())
+      .then((h) => { dangerUp = !!h?.ok; if (dangerUp) switchBasemapIfNeeded(); })
+      .catch(() => { dangerUp = false; });
+    map.on('moveend', switchBasemapIfNeeded);
+    // If the Danger style or its tiles start failing, drop back to the fallback for this visit.
+    map.on('error', (e) => {
+      const url = String(e?.error?.url || e?.source?.url || '');
+      if (basemap === 'danger' && (e?.error?.status >= 500 || e?.error?.name === 'TypeError') && (!url || url.startsWith(danger.styleUrl.split('/styles/')[0]))) {
+        dangerUp = false;
+        switchBasemapIfNeeded();
+      }
+    });
+  }
 
-      map.addImage('camera-direction', directionTickImage(), { pixelRatio: 2 });
-      map.addSource('normal-route', { type: 'geojson', data: EMPTY });
-      map.addSource('safe-route', { type: 'geojson', data: EMPTY });
-      map.addSource('cameras', { type: 'geojson', data: EMPTY });
+  map.on('click', 'cameras', (e) => {
+    const p = e.features[0].properties;
+    new maplibregl.Popup({ className: 'camera-popup' })
+      .setLngLat(e.features[0].geometry.coordinates)
+      .setHTML(`
+        <div class="camera-popup-title">${escapeHtml(p.manufacturer)}</div>
+        <div class="camera-popup-detail">
+          <strong>Operator:</strong> ${escapeHtml(p.operator)}<br>
+          <strong>Direction:</strong> ${escapeHtml(p.direction)}<br>
+          <strong>ID:</strong> ${escapeHtml(String(p.id))}
+        </div>`)
+      .addTo(map);
+  });
+  map.on('mouseenter', 'cameras', () => { map.getCanvas().style.cursor = 'pointer'; });
+  map.on('mouseleave', 'cameras', () => { map.getCanvas().style.cursor = ''; });
 
-      map.addLayer({
-        id: 'normal-route', type: 'line', source: 'normal-route',
-        layout: { 'line-cap': 'round', 'line-join': 'round' },
-        paint: { 'line-color': '#f87171', 'line-width': 4, 'line-opacity': 0.6, 'line-dasharray': [2.5, 2] },
-      });
-      map.addLayer({
-        id: 'safe-route', type: 'line', source: 'safe-route',
-        layout: { 'line-cap': 'round', 'line-join': 'round' },
-        paint: { 'line-color': '#34d399', 'line-width': 5, 'line-opacity': 0.85 },
-      });
-      map.addLayer({
-        id: 'cameras-glow', type: 'circle', source: 'cameras',
-        paint: {
-          'circle-radius': ['case', ['get', 'avoided'], 12, 9],
-          'circle-color': '#f87171', 'circle-opacity': 0.25, 'circle-blur': 0.8,
-        },
-      });
-      map.addLayer({
-        id: 'cameras-direction', type: 'symbol', source: 'cameras', minzoom: 12,
-        filter: ['has', 'bearing'],
-        layout: {
-          'icon-image': 'camera-direction',
-          'icon-rotate': ['get', 'bearing'],
-          'icon-rotation-alignment': 'map',
-          'icon-allow-overlap': true,
-          'icon-ignore-placement': true,
-        },
-      });
-      map.addLayer({
-        id: 'cameras', type: 'circle', source: 'cameras',
-        paint: {
-          'circle-radius': ['interpolate', ['linear'], ['zoom'], 5, 2, 12, 5],
-          'circle-color': '#f87171',
-          'circle-stroke-color': ['case', ['get', 'avoided'], '#ffffff', 'rgba(248,113,113,0.6)'],
-          'circle-stroke-width': ['interpolate', ['linear'], ['zoom'], 5, 0.5, 12, 2],
-        },
-      });
-
-      map.on('click', 'cameras', (e) => {
-        const p = e.features[0].properties;
-        new maplibregl.Popup({ className: 'camera-popup' })
-          .setLngLat(e.features[0].geometry.coordinates)
-          .setHTML(`
-            <div class="camera-popup-title">${escapeHtml(p.manufacturer)}</div>
-            <div class="camera-popup-detail">
-              <strong>Operator:</strong> ${escapeHtml(p.operator)}<br>
-              <strong>Direction:</strong> ${escapeHtml(p.direction)}<br>
-              <strong>ID:</strong> ${escapeHtml(String(p.id))}
-            </div>`)
-          .addTo(map);
-      });
-      map.on('mouseenter', 'cameras', () => { map.getCanvas().style.cursor = 'pointer'; });
-      map.on('mouseleave', 'cameras', () => { map.getCanvas().style.cursor = ''; });
-      resolve();
-    })
-  );
-  if (import.meta.env?.DEV) globalThis.__map = map;
+  if (import.meta.env?.DEV) {
+    globalThis.__map = map;
+    globalThis.__basemap = () => basemap;
+  }
   return map;
 }
 
-const setData = (id, data) => ready.then(() => map.getSource(id).setData(data));
+// Remember the data so it survives a basemap switch, and draw it if the source is there.
+const setData = (id, data) => {
+  lastData[id] = data;
+  return ready.then(() => map.getSource(id)?.setData(data));
+};
 
 /**
  * Display cameras on the map.
