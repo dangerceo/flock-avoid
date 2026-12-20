@@ -2,10 +2,10 @@
  * DeFlock Router — Main entry point.
  * Wires up map, geocoding, presets, map-click selection, and active camera-avoidance routing.
  */
-import { initMap, displayCameras, displayRoutes, clearMap, getMap } from './map.js';
+import { initMap, displayCameras, displayRoutes, clearMap, onMapClick, getViewBounds } from './map.js';
 import { setupAutocomplete } from './geocoder.js';
 import { findRoutes } from './router.js';
-import { fetchCamerasForBounds } from './cameras.js';
+import { fetchCamerasForBounds, CameraDataError } from './cameras.js';
 import { formatDistance, formatDuration } from './utils.js';
 
 // State
@@ -66,11 +66,10 @@ const normalRouteCard = document.getElementById('normal-route-card');
 const safeRouteCard = document.getElementById('safe-route-card');
 
 // Initialize map
-const map = initMap('map');
+initMap('map');
 
 // Map click sets origin or destination
-map.on('click', (e) => {
-  const { lat, lng } = e.latlng;
+onMapClick(({ lat, lon: lng }) => {
   const label = `${lat.toFixed(4)}, ${lng.toFixed(4)}`;
 
   if (!originData || (originData && destData && nextClickTarget === 'origin')) {
@@ -114,28 +113,19 @@ document.querySelectorAll('.preset-chip').forEach((btn) => {
 
 // Scan Map Area button
 scanViewportBtn?.addEventListener('click', async () => {
-  const b = map.getBounds();
-  const bounds = {
-    minLat: b.getSouth(),
-    maxLat: b.getNorth(),
-    minLon: b.getWest(),
-    maxLon: b.getEast(),
-  };
+  const bounds = getViewBounds();
 
   loadingOverlay.classList.remove('hidden');
   loadingText.textContent = 'Scanning map area for ALPR cameras...';
 
   try {
-    const cams = await fetchCamerasForBounds(bounds);
-    const capped = cams.slice(0, 1500);
-    displayCameras(capped, new Set());
-    cameraStats.classList.remove('hidden');
-    camerasLoadedText.textContent =
-      cams.length > 1500
-        ? `${cams.length} cameras in view (showing 1,500)`
-        : `${cams.length} cameras in view`;
+    const { cameras: cams, dataDate, stale } = await fetchCamerasForBounds(bounds);
+    displayCameras(cams, new Set());
+    showCameraStats(`${cams.length.toLocaleString()} cameras in view`, dataDate, stale);
   } catch (err) {
     console.error('Failed scanning viewport:', err);
+    clearMap();
+    showCameraError(err);
   } finally {
     loadingOverlay.classList.add('hidden');
   }
@@ -186,6 +176,23 @@ function updateRouteButton() {
   routeBtn.disabled = !(originData && destData);
 }
 
+function formatDate(date) {
+  return date ? date.toLocaleDateString(undefined, { year: 'numeric', month: 'short', day: 'numeric' }) : 'unknown';
+}
+
+function showCameraStats(text, dataDate, stale) {
+  cameraStats.classList.remove('hidden', 'camera-stats-error');
+  cameraStats.classList.toggle('camera-stats-stale', !!stale);
+  camerasLoadedText.textContent = dataDate ? `${text} · data from ${formatDate(dataDate)}` : text;
+}
+
+function showCameraError(err) {
+  cameraStats.classList.remove('hidden', 'camera-stats-stale');
+  cameraStats.classList.add('camera-stats-error');
+  camerasLoadedText.textContent =
+    err instanceof CameraDataError ? err.message : `Camera scan failed: ${err.message}`;
+}
+
 function renderSteps(route, title) {
   if (!routeStepsEl || !route?.steps?.length) return;
   const rows = route.steps
@@ -221,13 +228,12 @@ async function calculateRoute() {
       loadingText.textContent = text;
     });
 
-    const { normalRoute, safeRoute, cameras } = result;
+    const { normalRoute, safeRoute, cameras, cameraData, avoidance } = result;
     currentNormalRoute = normalRoute || safeRoute;
     currentSafeRoute = safeRoute;
 
     // Show camera stats
-    cameraStats.classList.remove('hidden');
-    camerasLoadedText.textContent = `${cameras.length} cameras in route corridor`;
+    showCameraStats(`${cameras.length.toLocaleString()} cameras in route corridor`, cameraData.dataDate, cameraData.stale);
 
     // Build set of cameras the normal route hits but safe route avoids
     const normalCameraIds = normalRoute
@@ -236,13 +242,7 @@ async function calculateRoute() {
     const safeCameraIds = new Set(safeRoute.nearCameras.map(c => c.id));
     const avoidedIds = new Set([...normalCameraIds].filter(id => !safeCameraIds.has(id)));
 
-    // Display on map (cap marker rendering to 1500 to keep DOM responsive on cross-state routes)
-    const prioritizedCameras = [
-      ...cameras.filter(c => normalCameraIds.has(c.id) || safeCameraIds.has(c.id)),
-      ...cameras.filter(c => !normalCameraIds.has(c.id) && !safeCameraIds.has(c.id)),
-    ].slice(0, 1500);
-
-    displayCameras(prioritizedCameras, avoidedIds);
+    displayCameras(cameras, avoidedIds);
     displayRoutes(normalRoute, safeRoute);
 
     // Update stats panel
@@ -297,6 +297,25 @@ async function calculateRoute() {
       `;
     }
 
+    // Never overstate what avoidance did
+    if (avoidance.failed) {
+      routeSummary.innerHTML += `
+        <div class="route-caveat">Active avoidance could not find a way around the cameras on this trip,
+        so this is the least-exposed of the ordinary routes.</div>`;
+    } else if (avoidance.blocked) {
+      routeSummary.innerHTML += `
+        <div class="route-caveat">Steering around all ${avoidance.wanted} cameras left no drivable route,
+        so only the ${avoidance.excluded} nearest the route were avoided.</div>`;
+    } else if (avoidance.wanted > avoidance.limit) {
+      routeSummary.innerHTML += `
+        <div class="route-caveat">Avoidance was limited to the ${avoidance.limit} cameras nearest the route
+        (of ${avoidance.wanted}); the routing server accepts at most ${avoidance.limit} per request.</div>`;
+    }
+    if (cameraData.stale) {
+      routeSummary.innerHTML += `
+        <div class="route-caveat">Camera data was last updated ${formatDate(cameraData.dataDate)}. Newer cameras are not shown.</div>`;
+    }
+
     safeRouteCard.classList.add('active-card');
     normalRouteCard.classList.remove('active-card');
     renderSteps(safeRoute, 'Privacy Route (Recommended)');
@@ -305,8 +324,15 @@ async function calculateRoute() {
     routePanel.classList.remove('hidden');
   } catch (err) {
     console.error('Routing failed:', err);
-    loadingText.textContent = `Error: ${err.message}`;
-    await new Promise(r => setTimeout(r, 2000));
+    clearMap();
+    if (err instanceof CameraDataError) {
+      // No route is shown at all: an unchecked route must never look camera-free.
+      showCameraError(err);
+      loadingText.textContent = 'Camera data unavailable. This route cannot be checked for cameras.';
+    } else {
+      loadingText.textContent = `Error: ${err.message}`;
+    }
+    await new Promise(r => setTimeout(r, 3500));
   } finally {
     loadingOverlay.classList.add('hidden');
   }

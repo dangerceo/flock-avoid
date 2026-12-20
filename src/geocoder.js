@@ -2,7 +2,10 @@
  * Geocoding via Nominatim (OpenStreetMap).
  */
 
-const NOMINATIM_URL = 'https://nominatim.openstreetmap.org';
+import { mapservice } from './mapservice.js';
+import { politeFetch } from './net.js';
+
+const NOMINATIM_URL = mapservice.geocodeUrl;
 
 let debounceTimer = null;
 
@@ -23,7 +26,7 @@ export async function geocodeSearch(query) {
     });
 
     try {
-        const res = await fetch(`${NOMINATIM_URL}/search?${params}`, {
+        const res = await politeFetch(`${NOMINATIM_URL}/search?${params}`, {
             headers: { 'Accept': 'application/json' },
         });
 

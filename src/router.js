@@ -11,9 +11,13 @@ import {
   haversineDistance,
 } from './utils.js';
 import { fetchCamerasForBounds } from './cameras.js';
+import { mapservice } from './mapservice.js';
+import { politeFetch } from './net.js';
 
-const OSRM_URL = 'https://router.project-osrm.org/route/v1/driving';
-const VALHALLA_URL = 'https://valhalla1.openstreetmap.de/route';
+const OSRM_URL = mapservice.osrmUrl;
+const VALHALLA_URL = mapservice.valhallaUrl;
+// The routing server rejects requests with more exclusion polygons than this.
+const MAX_EXCLUDE_POLYGONS = mapservice.maxExcludePolygons;
 
 // Camera avoidance parameters
 const CAMERA_BUFFER_METERS = 65; // detection radius around route
@@ -33,7 +37,7 @@ async function fetchOSRMRoutes(originLat, originLon, destLat, destLon) {
     steps: 'true',
   });
 
-  const res = await fetch(`${OSRM_URL}/${coords}?${params}`);
+  const res = await politeFetch(`${OSRM_URL}/${coords}?${params}`);
   if (!res.ok) throw new Error(`OSRM request failed: ${res.status}`);
 
   const data = await res.json();
@@ -100,7 +104,7 @@ async function fetchValhallaRoutes(origin, dest, excludePolygons = [], alternate
     body.exclude_polygons = excludePolygons;
   }
 
-  const res = await fetch(VALHALLA_URL, {
+  const res = await politeFetch(VALHALLA_URL, {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify(body),
@@ -191,9 +195,11 @@ export function scoreRoute(route, cameras) {
 /**
  * Deduplicate cameras that are very close together (<45m) and keep those
  * safely away (>120m) from origin/destination so we don't block endpoints,
- * capped at maxPolygons so we stay well below Valhalla's 10,000m perimeter limit.
+ * capped at maxPolygons (the routing server's limit on exclusion polygons).
+ * Returns { polygons, wanted }: wanted is how many distinct cameras we would
+ * have excluded with no cap, so the caller can tell the user when it was cut.
  */
-function buildCameraExcludePolygons(nearCameras, origin, dest, maxPolygons = 38) {
+function buildCameraExcludePolygons(nearCameras, origin, dest, maxPolygons = MAX_EXCLUDE_POLYGONS) {
   const candidates = nearCameras
     .filter(c => {
       const distOrigin = haversineDistance(c.lat, c.lon, origin.lat, origin.lon);
@@ -202,18 +208,20 @@ function buildCameraExcludePolygons(nearCameras, origin, dest, maxPolygons = 38)
     })
     .sort((a, b) => a.distanceToRoute - b.distanceToRoute);
 
-  const selected = [];
+  const distinct = [];
   for (const cam of candidates) {
-    if (selected.length >= maxPolygons) break;
-    const tooClose = selected.some(
+    const tooClose = distinct.some(
       s => haversineDistance(cam.lat, cam.lon, s.lat, s.lon) < 45
     );
     if (!tooClose) {
-      selected.push(cam);
+      distinct.push(cam);
     }
   }
 
-  return selected.map(c => createExcludePolygon(c.lat, c.lon, 28));
+  return {
+    polygons: distinct.slice(0, maxPolygons).map(c => createExcludePolygon(c.lat, c.lon, 28)),
+    wanted: distinct.length,
+  };
 }
 
 /**
@@ -221,7 +229,7 @@ function buildCameraExcludePolygons(nearCameras, origin, dest, maxPolygons = 38)
  * @param {Object} origin - { lat, lon }
  * @param {Object} dest - { lat, lon }
  * @param {Function} onProgress - callback for status updates
- * @returns {Promise<Object>} { normalRoute, safeRoute, cameras, allRoutes }
+ * @returns {Promise<Object>} { normalRoute, safeRoute, cameras, cameraData, avoidance, allRoutes }
  */
 export async function findRoutes(origin, dest, onProgress) {
   onProgress?.('Calculating baseline & alternative routes...');
@@ -245,7 +253,7 @@ export async function findRoutes(origin, dest, onProgress) {
 
   // Fetch cameras in the route corridor
   onProgress?.('Loading DeFlock ALPR camera data...');
-  const cameras = await fetchCamerasForBounds(bounds, (loaded, total) => {
+  const { cameras, dataDate, stale } = await fetchCamerasForBounds(bounds, (loaded, total) => {
     onProgress?.(`Loading cameras... (${loaded}/${total} regions)`);
   });
 
@@ -269,6 +277,9 @@ export async function findRoutes(origin, dest, onProgress) {
   // a camera-avoiding route via Valhalla's exclude_polygons!
   const bestInitial = [...scoredRoutes].sort((a, b) => a.cameraScore - b.cameraScore)[0];
 
+  // What active avoidance actually did, so the UI never overstates it.
+  const avoidance = { wanted: 0, excluded: 0, limit: MAX_EXCLUDE_POLYGONS, failed: false, blocked: false };
+
   if (fastestStandard.cameraCount > 0) {
     onProgress?.(`Actively routing around ${fastestStandard.cameraCount} ALPR cameras...`);
     const encounteredToAvoid = [...fastestStandard.nearCameras];
@@ -276,13 +287,23 @@ export async function findRoutes(origin, dest, onProgress) {
       encounteredToAvoid.push(...bestInitial.nearCameras);
     }
 
-    const polygons = buildCameraExcludePolygons(encounteredToAvoid, origin, dest, 38);
+    const { polygons, wanted } = buildCameraExcludePolygons(encounteredToAvoid, origin, dest);
+    avoidance.wanted = wanted;
+    avoidance.excluded = polygons.length;
     if (polygons.length > 0) {
       let avoidedRoutes = await fetchValhallaRoutes(origin, dest, polygons, 1).catch(() => null);
       if (!avoidedRoutes && polygons.length > 4) {
         // Fallback if excluding all cameras blocks a bridge/chokepoint: try excluding the closest half
         const halfPolygons = polygons.slice(0, Math.max(4, Math.floor(polygons.length / 2)));
         avoidedRoutes = await fetchValhallaRoutes(origin, dest, halfPolygons, 1).catch(() => null);
+        if (avoidedRoutes) {
+          avoidance.excluded = halfPolygons.length;
+          avoidance.blocked = true; // excluding every camera left no drivable route
+        }
+      }
+      if (!avoidedRoutes) {
+        avoidance.failed = true;
+        avoidance.excluded = 0;
       }
 
       if (avoidedRoutes) {
@@ -298,7 +319,9 @@ export async function findRoutes(origin, dest, onProgress) {
           // Second pass: if the avoided route hit new cameras along the detour, exclude both sets!
           if (cameraCount > 0 && cameraCount < fastestStandard.cameraCount) {
             const combinedCams = [...encounteredToAvoid, ...nearCameras];
-            const polygonsPass2 = buildCameraExcludePolygons(combinedCams, origin, dest, 38);
+            const pass2 = buildCameraExcludePolygons(combinedCams, origin, dest);
+            const polygonsPass2 = pass2.polygons;
+            avoidance.wanted = Math.max(avoidance.wanted, pass2.wanted);
             if (polygonsPass2.length > polygons.length) {
               const pass2Routes = await fetchValhallaRoutes(origin, dest, polygonsPass2, 0).catch(() => []);
               for (const p2r of pass2Routes) {
@@ -338,6 +361,8 @@ export async function findRoutes(origin, dest, onProgress) {
     normalRoute: isSameRoute ? null : normalRoute,
     safeRoute,
     cameras,
+    cameraData: { dataDate, stale },
+    avoidance,
     allRoutes: scoredRoutes,
   };
 }
